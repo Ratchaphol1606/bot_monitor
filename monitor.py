@@ -545,8 +545,8 @@ class Tracker:
         self.ready_streak = 0
         self.next_at = time.time() + seconds + random.uniform(0, 3)
 
-    def update(self, cfg, base_interval):
-        state, detail, status = classify(self.item, cfg)
+    def update(self, cfg, base_interval, result=None):
+        state, detail, status = result if result else classify(self.item, cfg)
         log_check(self.item, state, detail, status)
         self.state, self.detail, self.last = state, detail, time.time()
         fire = False
@@ -597,6 +597,62 @@ def render(trackers, interval, log):
     print("\n".join(out), flush=True)
 
 
+def halt_retailer(blocked_tracker, trackers, cfg, log):
+    """WAF/403 block: isolate only that retailer/host (stop or cooldown), alert once, keep others running."""
+    r = retailer_of(blocked_tracker.item)
+    scope = scope_key(blocked_tracker.item)
+    why = blocked_tracker.detail
+    r_cfg = _retailer_cfg(blocked_tracker.item, cfg)
+    # Default: auto-retry after a cooldown that doubles on each consecutive block (15 min -> 6 h cap).
+    # Set block_cooldown_seconds to 0 (globally, per retailer or per item) to stop that retailer until restart.
+    base_cd = int(r_cfg.get("block_cooldown_seconds", cfg.get("block_cooldown_seconds", 900)) or 0)
+    blocked_tracker.block_count += 1
+    cooldown_s = min(base_cd * (2 ** min(blocked_tracker.block_count - 1, 5)), 21600) if base_cd > 0 else 0
+    already_alerted = blocked_tracker.block_alerted
+    for x in trackers:
+        if scope_key(x.item) == scope and not x.halted:
+            x.block_alerted = True
+            x.block_count = blocked_tracker.block_count
+            if cooldown_s > 0:
+                x.cooldown(f"cooldown {cooldown_s}s: {why}", cooldown_s)
+            else:
+                x.halt(f"stopped: {why}")
+    if cooldown_s > 0:
+        log.append(f"{C['r']}{now()} {r}: {why} -> cooling down for {cooldown_s}s{C['0']}")
+        msg = f"{why}. Cooling down {r} for {cooldown_s}s (retries automatically); other retailers continue. For a durable fix configure an authorized api_url, cookie_file or auth_token for {r}."
+    else:
+        log.append(f"{C['r']}{now()} {r}: {why} -> stopped checking this retailer{C['0']}")
+        msg = f"{why}. Stopped checking {r}; other retailers continue. Restart later or supply authorized endpoint/session."
+    if not already_alerted:
+        notify(
+            cfg,
+            f"{r} blocked the monitor",
+            msg,
+            priority="default",
+        )
+
+
+def process_tracker(t, trackers, cfg, log, interval, result=None):
+    """Run one check for a tracker and handle block/alert/log side effects. Shared by monitor.py and ui.py."""
+    before = t.state
+    fired = t.update(cfg, interval, result)
+    save_state(trackers)
+    if t.state == "blocked":
+        halt_retailer(t, trackers, cfg, log)
+    elif fired:
+        msg = f"{t.item['name']} is AVAILABLE\n{t.item['url']}"
+        log.append(f"{C['g']}{now()} {t.item['name']} AVAILABLE{C['0']}")
+        notify(cfg, "PS5 AVAILABLE", msg, t.item["url"], "urgent")
+        beep(True)
+        if cfg.get("open_browser", True):
+            try:
+                webbrowser.open(t.item["url"])  # your normal browser, your logins
+            except Exception:
+                pass
+    elif t.state != before:
+        log.append(f"{now()} {t.item['name']}: {before} -> {t.state} {t.detail}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=str(BASE_DIR / "monitor_config.json"))
@@ -622,40 +678,6 @@ def main():
     trackers = [Tracker(i, confirm, saved.get(i["name"], False), cfg=cfg) for i in cfg["items"]]
     log = []
 
-    def halt_retailer(blocked_tracker, log):
-        """WAF/403 block: isolate only that retailer/host (stop or cooldown), alert once, keep others running."""
-        r = retailer_of(blocked_tracker.item)
-        scope = scope_key(blocked_tracker.item)
-        why = blocked_tracker.detail
-        r_cfg = _retailer_cfg(blocked_tracker.item, cfg)
-        # Default: auto-retry after a cooldown that doubles on each consecutive block (15 min -> 6 h cap).
-        # Set block_cooldown_seconds to 0 (globally, per retailer or per item) to stop that retailer until restart.
-        base_cd = int(r_cfg.get("block_cooldown_seconds", cfg.get("block_cooldown_seconds", 900)) or 0)
-        blocked_tracker.block_count += 1
-        cooldown_s = min(base_cd * (2 ** min(blocked_tracker.block_count - 1, 5)), 21600) if base_cd > 0 else 0
-        already_alerted = blocked_tracker.block_alerted
-        for x in trackers:
-            if scope_key(x.item) == scope and not x.halted:
-                x.block_alerted = True
-                x.block_count = blocked_tracker.block_count
-                if cooldown_s > 0:
-                    x.cooldown(f"cooldown {cooldown_s}s: {why}", cooldown_s)
-                else:
-                    x.halt(f"stopped: {why}")
-        if cooldown_s > 0:
-            log.append(f"{C['r']}{now()} {r}: {why} -> cooling down for {cooldown_s}s{C['0']}")
-            msg = f"{why}. Cooling down {r} for {cooldown_s}s (retries automatically); other retailers continue. For a durable fix configure an authorized api_url, cookie_file or auth_token for {r}."
-        else:
-            log.append(f"{C['r']}{now()} {r}: {why} -> stopped checking this retailer{C['0']}")
-            msg = f"{why}. Stopped checking {r}; other retailers continue. Restart later or supply authorized endpoint/session."
-        if not already_alerted:
-            notify(
-                cfg,
-                f"{r} blocked the monitor",
-                msg,
-                priority="default",
-            )
-
     if a.once:
         for t in trackers:
             if t.halted or (t.state == "blocked" and t.next_at > time.time()):
@@ -663,7 +685,7 @@ def main():
                 continue
             t.update(cfg, interval)
             if t.state == "blocked":
-                halt_retailer(t, [])
+                halt_retailer(t, trackers, cfg, [])
             print(f"{t.item['name']}: {t.state} {t.detail}")
             if a.debug and t.item["name"] in LAST_FETCH:
                 status, body = LAST_FETCH[t.item["name"]]
@@ -686,23 +708,7 @@ def main():
     while True:
         for t in trackers:
             if not t.halted and time.time() >= t.next_at:
-                before = t.state
-                fired = t.update(cfg, interval)
-                save_state(trackers)
-                if t.state == "blocked":
-                    halt_retailer(t, log)
-                elif fired:
-                    msg = f"{t.item['name']} is AVAILABLE\n{t.item['url']}"
-                    log.append(f"{C['g']}{now()} {t.item['name']} AVAILABLE{C['0']}")
-                    notify(cfg, "PS5 AVAILABLE", msg, t.item["url"], "urgent")
-                    beep(True)
-                    if cfg.get("open_browser", True):
-                        try:
-                            webbrowser.open(t.item["url"])  # your normal browser, your logins
-                        except Exception:
-                            pass
-                elif t.state != before:
-                    log.append(f"{now()} {t.item['name']}: {before} -> {t.state} {t.detail}")
+                process_tracker(t, trackers, cfg, log, interval)
         render(trackers, interval, log)
 
         end = time.time() + 1
