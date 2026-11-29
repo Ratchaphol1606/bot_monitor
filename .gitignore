@@ -1,0 +1,7 @@
+monitor_config.json
+monitor_state.json
+monitor_log.jsonl
+dump_*.html
+dump_*.json
+__pycache__/
+*.cookies
